@@ -100,11 +100,20 @@ pub fn build_private_nif_animation_graphs(
 #[cfg(test)]
 mod graph_builder_tests {
     use super::*;
-    use crate::nif_animation::bevy_types::{AnimType, Priority, NUM_DISCRETE_REGIONS};
-    use bevy_animation::{AnimationClip, graph::AnimationNodeIndex};
-    use bevy_app::{App, Update};
+    use crate::nif_animation::bevy_types::{
+        AnimType, Priority, REGION_INDEX_LEFT_ARM, REGION_INDEX_LOWER_BODY,
+        REGION_INDEX_RIGHT_ARM, REGION_INDEX_TORSO, NUM_DISCRETE_REGIONS,
+    };
+    use crate::nif_animation::parser_helpers::{
+        determine_bone_primary_region_index, make_bevy_curve,
+    };
+    use bevy_animation::{
+        animated_field, animation_curves::AnimatableCurve, AnimatedBy, AnimationClip,
+        AnimationPlugin, AnimationPlayer, AnimationTargetId, graph::AnimationNodeIndex,
+    };
+    use bevy::prelude::{App, GlobalTransform, MinimalPlugins, Transform, Update};
     use bevy_asset::Handle;
-    use bevy_math::Vec3;
+    use bevy_math::{Quat, Vec3};
     use std::collections::HashMap;
 
     fn test_skeleton() -> Skeleton {
@@ -258,5 +267,248 @@ mod graph_builder_tests {
             h1.id(),
             "system must be one-shot per entity (Added<AnimationPlayer> guard)"
         );
+    }
+
+    // ---- Headless end-to-end mask pipeline test ---------------------------------
+    //
+    // Mirrors the client's `recalculate_and_apply_masks` writes against the REAL
+    // builder topology (root -> blend(0.5) -> clips) and verifies, with actual
+    // evaluation frames, that:
+    //   1. two active clips with NO masks blend 50/50 (control: the test can
+    //      detect a mix),
+    //   2. applying the client's per-region mask bits makes the region winner
+    //      win each bone at FULL strength (no 50/50),
+    //   3. a single active clip through blend(0.5) evaluates at full strength.
+
+    const TEST_BONES: [&str; 4] = [
+        "Bip01", // lower body (region 0)
+        "Bip01 Spine1", // torso (region 1)
+        "Bip01 L Clavicle", // left arm (region 2)
+        "Bip01 R Clavicle", // right arm (region 3)
+    ];
+
+    fn mask_test_skeleton() -> Skeleton {
+        let mut skeleton = Skeleton::new();
+        for (i, name) in TEST_BONES.iter().enumerate() {
+            skeleton.add_bone(Entity::from_bits(100 + i as u64), name.to_string(), None);
+        }
+        skeleton
+    }
+
+    fn pose_clip(poses: [Quat; 4]) -> AnimationClip {
+        let mut clip = AnimationClip::default();
+        for (i, name) in TEST_BONES.iter().enumerate() {
+            let q = poses[i];
+            // Constant pose over a long domain — stable for any small elapsed
+            // time, and the 100s domain sets the clip duration.
+            let curve = make_bevy_curve::<Quat>(&[(0.0, q), (100.0, q)]).expect("2-keyframe curve");
+            clip.add_curve_to_target(
+                AnimationTargetId::from_name(&Name::new(name.to_string())),
+                AnimatableCurve::new(animated_field!(Transform::rotation), curve),
+            );
+        }
+        clip
+    }
+
+    fn bone_rotation(world: &bevy_ecs::prelude::World, e: Entity) -> Quat {
+        world.entity(e).get::<Transform>().unwrap().rotation
+    }
+
+    #[test]
+    fn headless_mask_pipeline_end_to_end() {
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins);
+        app.add_plugins(bevy_asset::AssetPlugin::default());
+        app.add_plugins(bevy_transform::TransformPlugin::default());
+        app.add_plugins(AnimationPlugin::default());
+        app.add_systems(Update, build_private_nif_animation_graphs);
+
+        // Ready (ha, node 2) vs walk (hb, node 3) — distinct poses per bone.
+        let pose_a: [Quat; 4] = [
+            Quat::from_rotation_x(0.5),
+            Quat::from_rotation_x(0.6),
+            Quat::from_rotation_x(0.7),
+            Quat::from_rotation_x(0.8),
+        ];
+        let pose_b: [Quat; 4] = [
+            Quat::from_rotation_y(1.0),
+            Quat::from_rotation_y(1.1),
+            Quat::from_rotation_y(1.2),
+            Quat::from_rotation_y(1.3),
+        ];
+        let check_skeleton = mask_test_skeleton();
+        let (ha, hb) = {
+            let mut assets = app.world_mut().resource_mut::<Assets<AnimationClip>>();
+            (assets.add(pose_clip(pose_a)), assets.add(pose_clip(pose_b)))
+        };
+        let root = app
+            .world_mut()
+            .spawn((
+                AnimationPlayer::default(),
+                test_animator(ha.clone(), hb.clone()),
+                mask_test_skeleton(),
+            ))
+            .id();
+        // NOTE: bevy 0.20 Entity bits must be NonZero — from_bits(0) panics.
+        let mut real_bones = [Entity::from_bits(1); 4];
+        {
+            let world = app.world_mut();
+            for (i, name) in TEST_BONES.iter().enumerate() {
+                real_bones[i] = world
+                    .spawn((
+                        Transform::default(),
+                        GlobalTransform::default(),
+                        AnimationTargetId::from_name(&Name::new(name.to_string())),
+                        AnimatedBy(root),
+                    ))
+                    .id();
+            }
+        }
+
+        // Frame 1: builder inserts the private graph (root=0, blend=1, ha=2, hb=3).
+        app.update();
+        let graph_handle = {
+            app.world()
+                .entity(root)
+                .get::<AnimationGraphHandle>()
+                .cloned()
+                .expect("private graph must be built")
+        };
+
+        // Sanity: mask groups land on the right regions (region bits used below).
+        {
+            let graph = app.world().resource::<Assets<AnimationGraph>>().get(&graph_handle).unwrap();
+            for (i, name) in TEST_BONES.iter().enumerate() {
+                let target = AnimationTargetId::from_name(&Name::new(name.to_string()));
+                let expected_region = [
+                    REGION_INDEX_LOWER_BODY,
+                    REGION_INDEX_TORSO,
+                    REGION_INDEX_LEFT_ARM,
+                    REGION_INDEX_RIGHT_ARM,
+                ][i];
+                let got = determine_bone_primary_region_index(name, &check_skeleton);
+                assert_eq!(got, expected_region, "region classification for {name}");
+                let group = graph.mask_groups.get(&target).copied().unwrap_or(0);
+                assert_eq!(
+                    group,
+                    1u64 << expected_region,
+                    "mask group bit for {name} (got {group:#x})"
+                );
+            }
+        }
+
+        // Play both clips (both nodes active, default weights).
+        let mut binding = app.world_mut().entity_mut(root);
+        let mut player = binding
+            .get_mut::<AnimationPlayer>()
+            .expect("root has AnimationPlayer");
+        player.play(AnimationNodeIndex::new(2));
+        player.play(AnimationNodeIndex::new(3));
+
+        // Frame 2: graph threaded; both clips unmasked -> 50/50 mix on every bone.
+        app.update();
+
+        let mix_check = |world: &bevy_ecs::prelude::World, e: Entity, i: usize| {
+            let got = bone_rotation(world, e);
+            let expected_mix = pose_a[i].slerp(pose_b[i], 0.5);
+            let d_mix = got.angle_between(expected_mix);
+            let d_a = got.angle_between(pose_a[i]);
+            let d_b = got.angle_between(pose_b[i]);
+            assert!(
+                d_mix < 0.01,
+                "{:?}: unmasked pair must be 50/50 (got angle {d_mix} rad from slerp; \
+                 {d_a} from A, {d_b} from B)",
+                TEST_BONES[i]
+            );
+            // And it must be a MIX, not either pure pose (distinctness guard).
+            assert!(d_a > 0.1 && d_b > 0.1, "control must be a mix, not a pure pose");
+        };
+        {
+            let world = app.world();
+            for (i, e) in real_bones.iter().enumerate() {
+                mix_check(world, *e, i);
+            }
+        }
+
+        // Apply the client's mask writes: ha (ready) wins region 0 only;
+        // hb (walk) wins regions 1..3. Exactly what `recalculate_and_apply_masks`
+        // computes: reset all clip nodes to fully masked, then unmask each
+        // winner's region bits.
+        {
+            let mut graphs = app.world_mut().resource_mut::<Assets<AnimationGraph>>();
+            let mut graph = graphs.get_mut(&graph_handle).unwrap();
+            graph.get_mut(AnimationNodeIndex::new(2)).unwrap().mask = !0;
+            graph.get_mut(AnimationNodeIndex::new(3)).unwrap().mask = !0;
+            // ready wins lower body:
+            graph
+                .get_mut(AnimationNodeIndex::new(2))
+                .unwrap()
+                .mask &= !(1u64 << REGION_INDEX_LOWER_BODY);
+            // walk wins torso + both arms:
+            let walk_regions = (1u64 << REGION_INDEX_TORSO)
+                | (1u64 << REGION_INDEX_LEFT_ARM)
+                | (1u64 << REGION_INDEX_RIGHT_ARM);
+            graph
+                .get_mut(AnimationNodeIndex::new(3))
+                .unwrap()
+                .mask &= !walk_regions;
+            // (AssetMut drop queues AssetEvent::Modified -> re-thread next frame.)
+        }
+
+        // Two more frames: event drain + re-thread + evaluate.
+        app.update();
+        app.update();
+
+        let winner_check = |world: &bevy_ecs::prelude::World, e: Entity, i: usize| {
+            let got = bone_rotation(world, e);
+            let expected = if i == REGION_INDEX_LOWER_BODY { pose_a[i] } else { pose_b[i] };
+            let other = if i == REGION_INDEX_LOWER_BODY { pose_b[i] } else { pose_a[i] };
+            let d_expected = got.angle_between(expected);
+            let d_other = got.angle_between(other);
+            assert!(
+                d_expected < 0.01,
+                "{:?}: masked winner must be full strength ({d_expected} rad from winner, {d_other} from loser)",
+                TEST_BONES[i]
+            );
+            assert!(d_other > 0.1, "{:?}: loser must be excluded, not blended", TEST_BONES[i]);
+        };
+        {
+            let world = app.world();
+            for (i, e) in real_bones.iter().enumerate() {
+                winner_check(world, *e, i);
+            }
+        }
+
+        // Single active clip through blend(0.5) must be full strength.
+        // (First reset masks: phase (b) left node 3 masked out of region 0,
+        // which would correctly keep Bip01 at the stale pose A.)
+        {
+            let mut graphs = app.world_mut().resource_mut::<Assets<AnimationGraph>>();
+            let mut graph = graphs.get_mut(&graph_handle).unwrap();
+            graph.get_mut(AnimationNodeIndex::new(2)).unwrap().mask = 0;
+            graph.get_mut(AnimationNodeIndex::new(3)).unwrap().mask = 0;
+        }
+        {
+            let mut binding = app.world_mut().entity_mut(root);
+            let mut player = binding
+                .get_mut::<AnimationPlayer>()
+                .expect("root has AnimationPlayer");
+            player.stop_all();
+            player.play(AnimationNodeIndex::new(3));
+        }
+        app.update();
+        app.update();
+        {
+            let world = app.world();
+            for (i, e) in real_bones.iter().enumerate() {
+                let got = bone_rotation(world, *e);
+                let d = got.angle_between(pose_b[i]);
+                assert!(
+                    d < 0.01,
+                    "{:?}: lone clip through blend(0.5) must be full strength ({d} rad off)",
+                    TEST_BONES[i]
+                );
+            }
+        }
     }
 }

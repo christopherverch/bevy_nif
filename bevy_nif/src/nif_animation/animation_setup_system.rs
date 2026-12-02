@@ -9,8 +9,8 @@ use crate::{
         animation_block_parser::{combat_anim_data_for, parse_and_split_animation_blocks},
         bevy_types::{AnimType, Priority},
         parser_helpers::{
-            determine_bone_primary_region_index, filter_and_retime_keyframes, flatten_keys_xz,
-            is_inherently_looping, make_bevy_curve, sample_vec3_curve,
+            filter_and_retime_keyframes, flatten_keys_xz, is_inherently_looping, make_bevy_curve,
+            sample_vec3_curve,
         },
         AnimationDefinition, NifAnimator, NifEvent, NifEventType, REGION_ROOT_LOWER_BODY,
     },
@@ -19,7 +19,7 @@ use crate::{
 use bevy_animation::{
     AnimatedBy, AnimationClip, AnimationPlayer, AnimationTargetId, animated_field,
     animation_curves::{AnimatableCurve, AnimatableKeyframeCurve},
-    graph::{AnimationGraph, AnimationGraphHandle},
+    graph::AnimationNodeIndex,
 };
 use bevy_asset::LoadContext;
 use bevy_ecs::{entity::Entity, name::Name, world::World};
@@ -231,18 +231,18 @@ pub fn setup_animations(
         keys
     };
     let animation_player = AnimationPlayer::default();
-    let mut animation_graph = AnimationGraph::new();
+    // v3 (glTF-faithful: bevy_gltf's `load_animations` feature builds no
+    // AnimationGraph at load time — only shared AnimationClip assets +
+    // AnimationPlayer on the scene; each player's graph is built per instance
+    // at spawn/setup): NO AnimationGraph is built at load time. Node indices
+    // are assigned deterministically — 0 = root, 1 = blend, 2.. = clips in
+    // parse order — and each spawned world-asset instance rebuilds its own
+    // private graph at runtime in `graph_builder::build_private_nif_animation_graphs`.
+    let mut next_node_index: usize = 2;
     let mut animation_definitions_map: HashMap<String, AnimationDefinition> = HashMap::new();
     // Text key events per clip name (relative time, original line) — used by
     // gameplay systems for C++ getTextKeyTime-style lookups and key enumeration.
     let mut text_key_events_map: HashMap<String, Vec<(f32, String)>> = HashMap::new();
-    let root_blend_node = animation_graph.add_blend(0.5, animation_graph.root);
-
-    // Add targets to graph mask based on pre-filtered `raw_bone_data`
-    for bone in &raw_bone_data {
-        let region_idx = determine_bone_primary_region_index(&bone.bone_name, skeleton);
-        animation_graph.add_target_to_mask_group(bone.target_id, region_idx as u32);
-    }
     for processed_clip in &processed_animations {
         let mut root_translation_curve: Option<AnimatableKeyframeCurve<Vec3>> = None;
         let mut bevy_clip = AnimationClip::default();
@@ -387,8 +387,12 @@ pub fn setup_animations(
                 }
             }
         }
-        let graph_node_index =
-            animation_graph.add_clip(bevy_clip_handle.clone(), 1.0, root_blend_node);
+        // Deterministic node index: the runtime builder
+        // (`graph_builder::build_graph_for`) re-adds clips in ascending
+        // `node_index` order against `root -> blend -> clips`, so this index
+        // is valid against every instance's rebuilt private graph.
+        let graph_node_index = AnimationNodeIndex::new(next_node_index);
+        next_node_index += 1;
 
         animation_definitions_map.insert(
             processed_clip.name.clone(),
@@ -483,11 +487,12 @@ pub fn setup_animations(
         }
     }
 
-    let animation_graph_handle =
-        load_context.add_labeled_asset("AnimationGraph".to_string(), animation_graph);
+    // v3: no AnimationGraph / AnimationGraphHandle is created or inserted at
+    // load time. Each world-asset instance builds its own private graph at
+    // spawn time (graph_builder::build_private_nif_animation_graphs), so
+    // instances from the same NIF never share node state.
     world.entity_mut(root_entity).insert((
         animation_player,
-        AnimationGraphHandle(animation_graph_handle),
         NifAnimator {
             animation_definitions: animation_definitions_map,
             active_animations: HashMap::new(),

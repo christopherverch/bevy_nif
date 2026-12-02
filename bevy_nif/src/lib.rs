@@ -22,7 +22,7 @@ pub use nif::types::*;
 
 use crate::attach_parts::{attach_parts_obs, insert_into_skeleton_map};
 use crate::loader_spawners::NifBox;
-use crate::nif_animation::give_private_nif_animation_graphs;
+use crate::nif_animation::build_private_nif_animation_graphs;
 use crate::physics::{handle_collider_tasks, spawn_collider_tasks};
 use crate::skeleton::{SkeletonIdManager, SkeletonMap};
 
@@ -43,7 +43,7 @@ impl Plugin for BevyNifPlugin {
             .add_observer(spawn_collider_tasks)
             .add_observer(attach_parts_obs)
             .add_observer(insert_into_skeleton_map);
-        app.add_systems(Update, (give_private_nif_animation_graphs, handle_collider_tasks));
+        app.add_systems(Update, (build_private_nif_animation_graphs, handle_collider_tasks));
         // check for one of avian's core plugins to check if the user already added the
         // physicsplugin
         if !app.is_plugin_added::<PhysicsSchedulePlugin>() {

@@ -36,14 +36,15 @@ use bevy_animation::{
 use bevy_asset::Assets;
 use bevy_ecs::{
     entity::Entity,
+    hierarchy::ChildOf,
     name::Name,
     query::Added,
-    system::{Commands, Query, ResMut},
+    system::{Commands, Query, Res, ResMut},
 };
 
 use crate::nif_animation::bevy_types::{AnimationDefinition, NifAnimator};
 use crate::nif_animation::parser_helpers::determine_bone_primary_region_index;
-use crate::skeleton::Skeleton;
+use crate::skeleton::{Skeleton, SkeletonMap};
 
 /// Builds the per-instance [`AnimationGraph`] for one NIF root:
 /// `root -> blend(0.5) -> every clip`, plus region mask groups for all bones.
@@ -89,13 +90,35 @@ pub fn build_graph_for(animator: &NifAnimator, skeleton: &Skeleton) -> Animation
 /// private [`AnimationGraphHandle`]. From then on the entity's node state
 /// (masks, weights) is private; sibling entities from the same NIF each own a
 /// separate graph asset.
+///
+/// Skeleton source: the instance's bones are MOVED into
+/// [`SkeletonMap::entity_to_skeleton`] by the `WorldInstanceReady` observer
+/// (`attach_parts::insert_into_skeleton_map`, `std::mem::take`) BEFORE this
+/// first-frame query runs, so the entity's own `Skeleton` component is
+/// bone-drained by build time. The map (keyed by the instance root, i.e. this
+/// entity or its parent) is the authoritative source; the component is only
+/// a fallback. Building from the drained component is what produced the
+/// 50/50 blend: empty mask groups let every clip write every bone.
 pub fn build_private_nif_animation_graphs(
     mut commands: Commands,
     mut graphs: ResMut<Assets<AnimationGraph>>,
-    entities: Query<(Entity, &NifAnimator, &Skeleton), Added<AnimationPlayer>>,
+    skeleton_map: Res<SkeletonMap>,
+    entities: Query<
+        (Entity, &NifAnimator, &Skeleton, Option<&ChildOf>),
+        Added<AnimationPlayer>,
+    >,
 ) {
-    for (entity, animator, skeleton) in &entities {
-        let graph = build_graph_for(animator, skeleton);
+    for (entity, animator, component_skeleton, child_of) in &entities {
+        let full_skeleton = skeleton_map
+            .entity_to_skeleton
+            .get(&entity)
+            .or_else(|| child_of.and_then(|c| skeleton_map.entity_to_skeleton.get(&c.0)));
+        let graph = match full_skeleton {
+            Some(s) if !s.bones.is_empty() => build_graph_for(animator, s),
+            // Fallback: the component itself (possibly bone-drained) — keeps
+            // non-world-asset spawn paths working as before.
+            _ => build_graph_for(animator, component_skeleton),
+        };
         commands.entity(entity).insert(AnimationGraphHandle(graphs.add(graph)));
     }
 }
@@ -181,6 +204,7 @@ mod graph_builder_tests {
     fn rebuilt_graph_matches_loader_node_indices_and_mask_groups() {
         let mut app = App::new();
         app.init_resource::<Assets<AnimationClip>>();
+        app.init_resource::<SkeletonMap>();
         let (ha, hb) = {
             let mut assets = app.world_mut().resource_mut::<Assets<AnimationClip>>();
             (assets.add(AnimationClip::default()), assets.add(AnimationClip::default()))
@@ -214,6 +238,7 @@ mod graph_builder_tests {
         let mut app = App::new();
         app.init_resource::<Assets<AnimationGraph>>();
         app.init_resource::<Assets<AnimationClip>>();
+        app.init_resource::<SkeletonMap>();
         app.add_systems(Update, build_private_nif_animation_graphs);
 
         let (ha, hb) = {
@@ -320,6 +345,7 @@ mod graph_builder_tests {
     #[test]
     fn headless_mask_pipeline_end_to_end() {
         let mut app = App::new();
+        app.init_resource::<SkeletonMap>();
         app.add_plugins(MinimalPlugins);
         app.add_plugins(bevy_asset::AssetPlugin::default());
         app.add_plugins(bevy_transform::TransformPlugin::default());

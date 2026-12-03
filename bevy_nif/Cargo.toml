@@ -39,3 +39,6 @@ bevy = {version = "0.20", default-features = false, features = ["bevy_asset", "b
 [dev-dependencies]
 bevy-inspector-egui = "0.38.0"
 bevy_egui = "0.43.1"
+
+[lints]
+workspace = true

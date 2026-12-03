@@ -64,6 +64,9 @@ pub fn build_graph_for(animator: &NifAnimator, skeleton: &Skeleton) -> Animation
         let region_idx = determine_bone_primary_region_index(&bone.name, skeleton);
         graph.add_target_to_mask_group(
             AnimationTargetId::from_name(&Name::new(bone.name.clone())),
+            // Plain 0..=3 region index. bevy's `add_target_to_mask_group`
+            // shifts internally (`|= 1 << mask_group`), so the index goes in
+            // unshifted — do NOT pre-shift here (double shift = wrong group).
             region_idx as u32,
         );
     }

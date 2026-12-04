@@ -121,8 +121,6 @@ pub enum AnimType {
 pub struct NifAnimator {
     // Maps animation name (e.g., "Idle", "HandToHand:Chop") to its definition
     pub animation_definitions: HashMap<String, AnimationDefinition>,
-    // Currently playing animations on this animator, keyed by name
-    pub active_animations: HashMap<String, ActiveAnimation>,
     // Which priorities are currently controlling which regions
     pub active_regions: [Priority; NUM_DISCRETE_REGIONS],
     // Text key events per clip name (e.g. "sword1"), as (relative_time, original_line).

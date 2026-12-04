@@ -191,7 +191,6 @@ mod graph_builder_tests {
         );
         NifAnimator {
             animation_definitions: definitions,
-            active_animations: HashMap::new(),
             active_regions: [Priority::default(); NUM_DISCRETE_REGIONS],
             text_key_events: HashMap::new(),
         }

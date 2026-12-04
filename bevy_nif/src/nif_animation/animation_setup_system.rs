@@ -495,7 +495,6 @@ pub fn setup_animations(
         animation_player,
         NifAnimator {
             animation_definitions: animation_definitions_map,
-            active_animations: HashMap::new(),
             active_regions: [Priority::Default; 4],
             text_key_events: text_key_events_map,
         },

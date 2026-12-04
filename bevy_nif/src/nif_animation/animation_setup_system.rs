@@ -12,7 +12,7 @@ use crate::{
             filter_and_retime_keyframes, flatten_keys_xz, is_inherently_looping, make_bevy_curve,
             sample_vec3_curve,
         },
-        AnimationDefinition, NifAnimator, NifEvent, NifEventType, REGION_ROOT_LOWER_BODY,
+        AnimationDefinition, NifAnimator, NifEvent, REGION_ROOT_LOWER_BODY,
     },
     skeleton::Skeleton,
 };
@@ -335,29 +335,15 @@ pub fn setup_animations(
                             .push((relative_time, original_line.to_string()));
 
                         // Emit a generic TextKey event for every key so gameplay
-                        // systems can implement C++ handleTextKey dispatch.
+                        // systems can implement C++ handleTextKey dispatch
+                        // (soundgen lines included; the client maps them to sounds).
                         bevy_clip.add_event(
                             relative_time,
-                            NifEvent {
-                                event_type: NifEventType::TextKey {
-                                    line: original_line.to_string(),
-                                },
+                            NifEvent::TextKey {
+                                line: original_line.to_string(),
                                 entity: root_entity,
                             },
                         );
-
-                        // Legacy SoundGen event (kept for existing consumers).
-                        if original_line.to_lowercase().contains("soundgen") {
-                            bevy_clip.add_event(
-                                relative_time,
-                                NifEvent {
-                                    event_type: NifEventType::SoundGen {
-                                        sound_name: original_line.to_string(),
-                                    },
-                                    entity: root_entity,
-                                },
-                            );
-                        }
                     }
                 }
             }

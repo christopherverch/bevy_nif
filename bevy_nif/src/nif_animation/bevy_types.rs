@@ -148,19 +148,13 @@ impl NifAnimator {
         }
     }
 }
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub enum NifEventType {
-    // Sound generation key (legacy; emitted in addition to TextKey for soundgen lines).
-    SoundGen { sound_name: String },
+/// Events emitted from animation clips at parsed key times.
+#[derive(Clone, Debug, Serialize, Deserialize, AnimationEvent)]
+pub enum NifEvent {
     // Generic text key fired for EVERY parsed NIF text key on the timeline.
     // `line` is the original line (e.g. "sword1: hit", "soundgen: left").
     // Mirrors OpenMW CharacterController::handleTextKey receiving raw key text.
-    TextKey { line: String },
-}
-#[derive(Clone, Debug, Serialize, Deserialize, AnimationEvent)]
-pub struct NifEvent {
-    pub entity: Entity,
-    pub event_type: NifEventType,
+    TextKey { entity: Entity, line: String },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]

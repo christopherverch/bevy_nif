@@ -4,7 +4,7 @@ use std::sync::{Mutex, OnceLock};
 #[cfg(target_arch = "wasm32")]
 include!(concat!(env!("OUT_DIR"), "/asset_manifest.rs"));
 
-fn path_cache() -> &'static Mutex<HashMap<String, Option<String>>> {
+pub fn path_cache() -> &'static Mutex<HashMap<String, Option<String>>> {
     static CACHE: OnceLock<Mutex<HashMap<String, Option<String>>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::default()))
 }
@@ -186,7 +186,7 @@ pub fn resolve_case_insensitive_path(path: &str) -> Option<String> {
 /// the `.dds` sibling of a path whose final segment carries a non-`.dds`
 /// extension (case-insensitive extension check), or `None` if the path
 /// already ends in `.dds` or its final segment has no extension.
-fn dds_sibling(path: &str) -> Option<String> {
+pub fn dds_sibling(path: &str) -> Option<String> {
     let lower = path.to_ascii_lowercase();
     if lower.ends_with(".dds") {
         return None;

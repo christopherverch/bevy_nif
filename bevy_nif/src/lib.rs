@@ -8,7 +8,7 @@ pub mod skeleton;
 pub mod spawning_ni_helpers;
 use avian3d::PhysicsPlugins;
 use avian3d::prelude::PhysicsSchedulePlugin;
-use bevy_app::{App, Plugin, Update};
+use bevy_app::{App, Plugin, PreUpdate, Update};
 use bevy_asset::AssetApp;
 use bevy_ecs::component::Component;
 use bevy_ecs::entity::Entity;
@@ -20,7 +20,7 @@ pub use helper_funcs::*;
 use loader::{BMPLoader, Nif, NifAssetLoader};
 pub use nif::types::*;
 
-use crate::attach_parts::{attach_parts_obs, insert_into_skeleton_map};
+use crate::attach_parts::{attach_parts_obs, capture_inverse_bindposes, insert_into_skeleton_map};
 use crate::loader_spawners::NifBox;
 use crate::nif_animation::build_private_nif_animation_graphs;
 use crate::physics::{handle_collider_tasks, spawn_collider_tasks};
@@ -44,6 +44,9 @@ impl Plugin for BevyNifPlugin {
             .add_observer(attach_parts_obs)
             .add_observer(insert_into_skeleton_map);
         app.add_systems(Update, (build_private_nif_animation_graphs, handle_collider_tasks));
+        // Re-bake SkinnedMesh inverse bind poses once their joints exist (first
+        // frame the mesh is visible); see the system's doc for why.
+        app.add_systems(PreUpdate, capture_inverse_bindposes);
         // check for one of avian's core plugins to check if the user already added the
         // physicsplugin
         if !app.is_plugin_added::<PhysicsSchedulePlugin>() {

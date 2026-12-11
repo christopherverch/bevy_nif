@@ -11,12 +11,15 @@ use bevy_ecs::{
     entity::Entity,
     hierarchy::{ChildOf, Children},
     observer::On,
-    query::With,
+    query::{With, Without},
     system::{Commands, Query, Res, ResMut},
 };
 use bevy_log::{error, warn};
-use bevy_math::{Mat3, Quat};
-use bevy_mesh::{Mesh, Mesh3d, VertexAttributeValues, skinning::SkinnedMesh};
+use bevy_math::{Mat3, Mat4, Quat};
+use bevy_mesh::{
+    Mesh, Mesh3d, VertexAttributeValues,
+    skinning::{SkinnedMesh, SkinnedMeshInverseBindposes},
+};
 use bevy_pbr::{MeshMaterial3d, StandardMaterial};
 use bevy_render::render_resource::Face;
 use bevy_transform::components::Transform;
@@ -294,6 +297,71 @@ fn attach_parts_common(
             }
             _ => { // DoubleSidedRigid is only used as a marker for the user
             }
+        }
+    }
+}
+
+/// Marker: this SkinnedMesh's inverse bind poses were re-baked as the true
+/// inverse of each joint's world-space bind transform (see
+/// `capture_inverse_bindposes`).
+#[derive(Component)]
+pub struct FixedInverseBindposes;
+
+/// Re-bakes SkinnedMesh inverse bind poses at runtime.
+///
+/// NIF `NiSkinData::bone_data` entries are the bones' LOCAL bind transforms,
+/// but bevy's skinning pipeline computes `GlobalTransform(joint) * ibp`
+/// (bevy_pbr `skin.rs`), so the ibp must be the inverse of the joint's
+/// WORLD-space bind transform (including the rig's placement in the scene).
+/// Feeding the raw bone_data makes the skeleton placement apply twice,
+/// throwing the mesh far away from the skeleton at rest.
+///
+/// On the first frame a SkinnedMesh is visible, this composes each joint's
+/// Transform/ChildOf chain (spawn-time bind pose) and swaps the IBP asset
+/// for the true inverses. Reading the local chain (rather than
+/// GlobalTransform) is exact regardless of the previous frame's transform
+/// propagation, and is unaffected if an animation player already evaluated
+/// once: at t=0 NIF keyframes equal the bind pose. Swapping the handle fires
+/// `AssetChanged<SkinnedMesh>` and bevy_pbr re-extracts the joint matrices.
+/// If a joint (or its parent chain) is missing, capture is retried next frame.
+pub fn capture_inverse_bindposes(
+    mut commands: Commands,
+    mut skinned: Query<(&mut SkinnedMesh, Entity), Without<FixedInverseBindposes>>,
+    nodes: Query<(&Transform, Option<&ChildOf>)>,
+    mut ibp_assets: ResMut<Assets<SkinnedMeshInverseBindposes>>,
+) {
+    for (mut sm, entity) in skinned.iter_mut() {
+        let mut fixed = Vec::with_capacity(sm.joints.len());
+        let mut complete = true;
+        for &joint in &sm.joints {
+            let Ok((joint_tf, joint_parent)) = nodes.get(joint) else {
+                complete = false;
+                break;
+            };
+            let mut world_from_local = joint_tf.to_matrix();
+            let mut parent = joint_parent.map(|c| c.0);
+            let mut depth = 0;
+            while let Some(p) = parent {
+                let Ok((p_tf, next_parent)) = nodes.get(p) else {
+                    complete = false;
+                    break;
+                };
+                world_from_local = p_tf.to_matrix() * world_from_local;
+                parent = next_parent.map(|c| c.0);
+                depth += 1;
+                if depth > 256 {
+                    // Cycle guard: treat as root (bevy hierarchy is a tree).
+                    parent = None;
+                }
+            }
+            if !complete {
+                break;
+            }
+            fixed.push(world_from_local.inverse());
+        }
+        if complete && !fixed.is_empty() {
+            sm.inverse_bindposes = ibp_assets.add(SkinnedMeshInverseBindposes::from(fixed));
+            commands.entity(entity).insert(FixedInverseBindposes);
         }
     }
 }

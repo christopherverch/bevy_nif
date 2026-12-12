@@ -8,8 +8,9 @@ pub fn path_cache() -> &'static Mutex<HashMap<String, Option<String>>> {
     static CACHE: OnceLock<Mutex<HashMap<String, Option<String>>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::default()))
 }
+/// Converts a windows-only path like "C:\abc" to platform-agnostic "C:/abc"
 #[inline]
-pub fn clean_path_common(path: &str, out: &mut String) {
+pub fn replace_backslashes(path: &str, out: &mut String) {
     out.clear();
     let trimmed = path.trim();
     out.reserve(trimmed.len());
@@ -24,7 +25,8 @@ pub fn clean_path_common(path: &str, out: &mut String) {
 }
 
 /// Checks if an asset exists in the compile-time manifest case-insensitively
-/// Wasm specific.
+/// Wasm needs a compile-time manifest because wasm doesn't support normal paths,
+/// so we need to build the asset paths into relative paths at compile time
 #[cfg(target_arch = "wasm32")]
 pub fn check_exists(base: &str) -> bool {
     let normalized = base.replace('\\', "/");
@@ -49,7 +51,7 @@ pub fn resolve_bevy_asset_path(input_path: &str, scratch: &mut String) -> bool {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn get_asset_base_path() -> std::path::PathBuf {
+pub fn get_asset_base_path() -> std::path::PathBuf {
     // Try CARGO_MANIFEST_DIR first (for `cargo run` development)
     if let Ok(manifest_dir) = std::env::var("CARGO_MANIFEST_DIR") {
         let path = std::path::PathBuf::from(manifest_dir).join("assets");
@@ -72,6 +74,7 @@ fn get_asset_base_path() -> std::path::PathBuf {
     std::path::PathBuf::from("assets")
 }
 
+/// Prepends the path to wherever the assets folder is to this string
 #[cfg(not(target_arch = "wasm32"))]
 pub fn prepend_asset_path(str: &str) -> std::path::PathBuf {
     let mut path = get_asset_base_path();
@@ -80,12 +83,6 @@ pub fn prepend_asset_path(str: &str) -> std::path::PathBuf {
     path.push(clean_str);
     path
 }
-/// The asset root directory (absolute), resolved the same way as
-/// [`prepend_asset_path`].
-#[cfg(not(target_arch = "wasm32"))]
-pub fn asset_root() -> std::path::PathBuf {
-    get_asset_base_path()
-}
 
 #[cfg(not(target_arch = "wasm32"))]
 pub fn check_exists(base: &str) -> bool {
@@ -93,9 +90,8 @@ pub fn check_exists(base: &str) -> bool {
     if path.exists() {
         return true;
     }
-    // Loose file missing: the asset may be packed in a .bsa archive (the
-    // stock Morrowind/Tribunal/Bloodmoon data ships almost everything in
-    // Morrowind.bsa et al.).
+    // We didn't find the path loosely on disk,
+    // try and find it in the bsa files
     bsa::bsa_set().find_any(base).is_some()
 }
 #[cfg(not(target_arch = "wasm32"))]
@@ -110,7 +106,7 @@ pub fn resolve_bevy_asset_path(input_path: &str, scratch: &mut String) -> bool {
             // Return the cleaned input path so the BSA-aware asset reader
             // (see the `bsa` crate) can serve it.
             if bsa::bsa_set().find_any(input_path).is_some() {
-                clean_path_common(input_path, scratch);
+                replace_backslashes(input_path, scratch);
                 return !scratch.is_empty();
             }
             return false;
@@ -125,7 +121,7 @@ pub fn resolve_bevy_asset_path(input_path: &str, scratch: &mut String) -> bool {
         Err(_) => return false,
     };
 
-    clean_path_common(&rel_to_assets.to_string_lossy(), scratch);
+    replace_backslashes(&rel_to_assets.to_string_lossy(), scratch);
     !scratch.is_empty()
 }
 
@@ -180,12 +176,8 @@ pub fn resolve_case_insensitive_path(path: &str) -> Option<String> {
         .is_file()
         .then(|| current_path.to_string_lossy().into_owned())
 }
-/// This data set names textures with source extensions — bare `.tga` in
-/// ESM LTEX records, `.bmp` in the character-mesh NIF texture blocks —
-/// while the BSAs store every texture as `textures/<stem>.dds`. Returns
-/// the `.dds` sibling of a path whose final segment carries a non-`.dds`
-/// extension (case-insensitive extension check), or `None` if the path
-/// already ends in `.dds` or its final segment has no extension.
+/// Replaces the extension with `.dds` so if the file isn't loose, we can find its dds-compressed
+/// version in the bsa files.
 pub fn dds_sibling(path: &str) -> Option<String> {
     let lower = path.to_ascii_lowercase();
     if lower.ends_with(".dds") {
@@ -201,11 +193,12 @@ pub fn dds_sibling(path: &str) -> Option<String> {
 }
 
 pub fn resolve_nif_texture_path(nif_path: &str, scratch: &mut String) -> bool {
-    clean_path_common(nif_path, scratch);
+    replace_backslashes(nif_path, scratch);
     if scratch.is_empty() {
         return false;
     }
 
+    // If we already found this path once, just return the cached version.
     if let Ok(cache) = path_cache().lock() {
         if let Some(cached_opt) = cache.get(scratch.as_str()) {
             if let Some(cached_path) = cached_opt {
@@ -218,6 +211,7 @@ pub fn resolve_nif_texture_path(nif_path: &str, scratch: &mut String) -> bool {
         }
     }
 
+    // Do a whole bunch of junk to try and find the actual textures location
     let cache_key = scratch.clone();
     let starts_with_textures = scratch.len() >= 9 && scratch[..9].eq_ignore_ascii_case("textures/");
 
@@ -246,10 +240,8 @@ pub fn resolve_nif_texture_path(nif_path: &str, scratch: &mut String) -> bool {
         scratch.push_str(&base);
         true
     } else if let Some(dds_base) = dds_sibling(&base) {
-        // This data set names textures with source extensions (bare
-        // `.tga` in LTEX records, `.bmp` in NIF texture blocks) while the
-        // BSAs store them as `textures/<stem>.dds`. Try the `.dds`
-        // sibling before giving up.
+        // Readers often use the pre-compressed extension (.tga, .bmp),
+        // so look for a dds with the same name, and if it exists load that (and decompress) instead
         if check_exists(&dds_base) {
             scratch.clear();
             scratch.push_str(&dds_base);
@@ -261,6 +253,7 @@ pub fn resolve_nif_texture_path(nif_path: &str, scratch: &mut String) -> bool {
         resolve_bevy_asset_path(&base, scratch)
     };
 
+    // Cache this path so we don't have to do all this logic next time we try to load it
     if let Ok(mut cache) = path_cache().lock() {
         let entry = if found { Some(scratch.clone()) } else { None };
         cache.insert(cache_key, entry);
@@ -270,7 +263,7 @@ pub fn resolve_nif_texture_path(nif_path: &str, scratch: &mut String) -> bool {
 }
 
 pub fn resolve_nif_model_path(model_path: &str, scratch: &mut String) -> bool {
-    clean_path_common(model_path, scratch);
+    replace_backslashes(model_path, scratch);
     if scratch.is_empty() {
         return false;
     }
